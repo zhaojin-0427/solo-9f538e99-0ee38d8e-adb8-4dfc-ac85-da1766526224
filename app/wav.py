@@ -36,6 +36,10 @@ class WavInfo:
     data_length: int
     frame_count: int
     file_size: int
+    #: RIFF chunk size exactly as declared in the header.
+    riff_size: int
+    #: ``data`` chunk size exactly as declared, before any clamping.
+    declared_data_length: int
 
     @property
     def duration_seconds(self) -> float:
@@ -49,9 +53,17 @@ def _fail(message: str) -> None:
 def parse_wav_stream(fp: BinaryIO) -> WavInfo:
     """Validate a WAV stream and return the audio payload location.
 
-    The stream is not rewound after parsing.  Chunk sizes are clamped to the
-    actual file length so truncated ``data`` chunks degrade gracefully rather
-    than causing huge seeks.
+    The stream is not rewound after parsing.  A playable frame has to live in
+    the intersection of three byte ranges:
+
+    1. the ``data`` chunk as declared by its own size field,
+    2. the RIFF container as declared by the RIFF size field, and
+    3. the bytes that actually exist on disk.
+
+    Bytes outside that intersection -- a ``data`` declaration that runs past
+    the RIFF end, RIFF padding/junk appended after the container, or a chunk
+    truncated by the filesystem -- are never counted as samples.  Only whole
+    frames (multiples of ``block_align``) are retained.
     """
 
     fp.seek(0, 2)
@@ -61,18 +73,28 @@ def parse_wav_stream(fp: BinaryIO) -> WavInfo:
     header = fp.read(12)
     if len(header) < 12 or header[0:4] != b"RIFF" or header[8:12] != b"WAVE":
         _fail("file is not a RIFF/WAVE file")
+    (riff_size,) = struct.unpack("<I", header[4:8])
+
+    # The RIFF size field counts every byte after the size field itself, so
+    # the declared container ends at 8 + riff_size.  That is a hard upper
+    # bound: bytes appended past it (padding, a second fake data chunk) are
+    # not part of the WAVE document even though they exist on disk.  Chunk
+    # reads are still naturally capped by the physical EOF below.
+    riff_end = 8 + riff_size
 
     fmt: tuple[int, int, int, int, int, int] | None = None
-    data: tuple[int, int] | None = None
+    data: tuple[int, int, int] | None = None  # (offset, declared, available)
 
-    while fp.tell() + 8 <= file_size:
+    while fp.tell() + 8 <= min(riff_end, file_size):
         chunk_header = fp.read(8)
         if len(chunk_header) < 8:
             break
         chunk_id = chunk_header[0:4]
         (chunk_size,) = struct.unpack("<I", chunk_header[4:8])
         body_offset = fp.tell()
-        remaining = file_size - body_offset
+        # Bytes usable for this chunk: inside both the RIFF container and
+        # the physical file.
+        remaining = min(riff_end, file_size) - body_offset
 
         if chunk_id == b"fmt ":
             if chunk_size < 16:
@@ -84,15 +106,16 @@ def parse_wav_stream(fp: BinaryIO) -> WavInfo:
                 _fail("fmt chunk is truncated")
             fmt = struct.unpack("<HHIIHH", raw[0:16])
         elif chunk_id == b"data" and data is None:
-            # A bogus/oversized data size means "rest of file".
-            actual = chunk_size if chunk_size <= remaining else remaining
-            data = (body_offset, actual)
+            # Playable bytes must be inside the data chunk, the RIFF
+            # container and the physical file simultaneously.
+            available = min(chunk_size, remaining)
+            data = (body_offset, chunk_size, max(available, 0))
 
         if chunk_size > remaining:
             # Cannot advance past a truncated chunk; nothing useful follows.
             break
         next_offset = body_offset + chunk_size + (chunk_size & 1)
-        if next_offset > file_size:
+        if next_offset > riff_end:
             break
         fp.seek(next_offset)
 
@@ -117,8 +140,9 @@ def parse_wav_stream(fp: BinaryIO) -> WavInfo:
     if block_align != BLOCK_ALIGN:
         _fail(f"expected block alignment {BLOCK_ALIGN}, got {block_align}")
 
-    data_offset, data_length = data
-    data_length -= data_length % BLOCK_ALIGN
+    data_offset, declared_data_length, available = data
+    # Drop a trailing partial frame; only complete samples are addressable.
+    data_length = available - available % BLOCK_ALIGN
     frame_count = data_length // BLOCK_ALIGN
     if frame_count == 0:
         _fail("WAV file contains no audio frames")
@@ -132,6 +156,8 @@ def parse_wav_stream(fp: BinaryIO) -> WavInfo:
         data_length=data_length,
         frame_count=frame_count,
         file_size=file_size,
+        riff_size=riff_size,
+        declared_data_length=declared_data_length,
     )
 
 

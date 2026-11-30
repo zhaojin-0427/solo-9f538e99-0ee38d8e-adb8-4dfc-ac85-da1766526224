@@ -49,6 +49,9 @@ SQLite tables (`app/db.py`):
 
 * `recordings` — original upload, its WAV format facts, the byte offset and
   length of the audio payload, and `revoked_at`.
+* `recording_verifications` — on-demand re-check results for stored WAVs
+  (status, verified frame count/payload location and reason). Rows are
+  created lazily and reused across restarts.
 * `programmes` — title, status (`draft`/`published`), `current_version`,
   total PCM length and file size.
 * `selections` — ordered half-open sample ranges, each resolved to a byte
@@ -60,6 +63,39 @@ SQLite tables (`app/db.py`):
 
 Because all of this is on disk, a listener can resume with an old version
 number after a process or container restart.
+
+## WAV payload rule: the three-way intersection
+
+A playable sample has to lie, simultaneously, inside:
+
+1. the `data` chunk as declared by its own size field,
+2. the RIFF container as declared by the RIFF size field
+   (`RIFF` end = `8 + riff_size`; bytes appended past it are never part of
+   the WAVE document), and
+3. the bytes physically present in the file.
+
+Only whole frames (multiples of `block_align`) inside that intersection are
+counted; a trailing partial frame is dropped. This means a `data` chunk that
+declares past the RIFF end, trailing junk after the RIFF container, and a
+filesystem-truncated chunk can never contribute addressable samples. The
+original upload is still preserved byte-for-byte.
+
+### On-demand verification of legacy recordings
+
+Recordings stored by older builds may have metadata that over-counts
+samples. Opening an existing database never scans media files. A recording
+is verified only when it is actually needed — when a draft selection
+references it or when a programme using it is published — by hashing the
+stored file (it must match its recorded `sha256`) and re-parsing it under
+the intersection rule. The result, including failure, is written to
+`recording_verifications` and reused across restarts; recording responses
+expose it under `verification` (`null` when never checked).
+
+Disk access runs outside every SQLite transaction and is serialised per
+recording, so one unreadable or stuck file can only block callers waiting on
+that recording; publishing and downloading unrelated programmes continues.
+Delivery of an already published programme never triggers a check: pinned
+versions are reproduced byte-for-byte from the frozen grid.
 
 ## The virtual programme file
 
@@ -95,8 +131,20 @@ Consequences:
 
 Only uncompressed (`audio_format == 1`), 48 000 Hz, 16-bit, mono PCM is
 accepted; anything else returns `415`. Extra RIFF chunks (e.g. `LIST`) are
-skipped, and a truncated `data` chunk is clamped to the bytes actually
-present.
+skipped. The playable payload is the data-chunk/RIFF/file intersection
+described above: a truncated `data` chunk is clamped to the bytes actually
+present inside the RIFF container, and trailing bytes beyond any declared
+limit are ignored.
+
+### Publishing legacy drafts
+
+A draft created before the intersection rule may still reference phantom
+samples. Publishing re-verifies every recording the draft actually uses and
+checks each selection against the verified payload. An out-of-bounds
+selection fails with `422`, naming both the recording and the selection
+position; the draft itself is left untouched so it can be re-cut and
+published again. Selections that stay within the playable range publish
+normally.
 
 ### Programmes
 
@@ -188,17 +236,19 @@ listener sends `version: 0`, `received_prefix_bytes: 0`.
 
 ```
 app/
-  config.py     settings from environment
-  db.py         SQLite schema and transactions
-  errors.py     domain errors → HTTP status codes
-  intervals.py  half-open interval algebra
-  main.py       FastAPI app, routes, error handlers
-  reader.py     virtual file layout, byte ranges, resume snapshot
-  schemas.py    Pydantic models (drive /docs)
-  service.py    uploads, programmes, publishing, revocation
-  storage.py    original upload storage
-  wav.py        WAV parsing and canonical header
-tests/          pytest suite (upload, programmes, resume, persistence, reads)
+  config.py       settings from environment
+  db.py           SQLite schema and transactions
+  errors.py       domain errors → HTTP status codes
+  intervals.py    half-open interval algebra
+  main.py         FastAPI app, routes, error handlers
+  reader.py       virtual file layout, byte ranges, resume snapshot
+  schemas.py      Pydantic models (drive /docs)
+  service.py      uploads, programmes, publishing, revocation
+  storage.py      original upload storage
+  verification.py lazy, cached on-demand WAV verification
+  wav.py          WAV parsing (three-way intersection) and canonical header
+tests/            pytest suite (upload, programmes, resume, persistence,
+                  reads, WAV bounds, verification/legacy behaviour)
 Dockerfile
 docker-compose.yml
 ```

@@ -76,6 +76,20 @@ CREATE TABLE IF NOT EXISTS revocations (
     recording_id TEXT NOT NULL UNIQUE REFERENCES recordings(id),
     created_at   TEXT NOT NULL
 );
+
+-- On-demand WAV verification results.  Rows are created lazily, only when a
+-- recording is actually used by a draft selection or a publish; opening an
+-- existing database never scans media files.  A row, including a failed one,
+-- is reusable across process restarts.
+CREATE TABLE IF NOT EXISTS recording_verifications (
+    recording_id        TEXT PRIMARY KEY REFERENCES recordings(id),
+    status              TEXT NOT NULL CHECK (status IN ('valid', 'invalid')),
+    verified_frame_count INTEGER,
+    verified_data_offset INTEGER,
+    verified_data_length INTEGER,
+    reason              TEXT NOT NULL,
+    checked_at          TEXT NOT NULL
+);
 """
 
 

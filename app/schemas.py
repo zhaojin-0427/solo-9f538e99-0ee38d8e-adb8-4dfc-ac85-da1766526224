@@ -193,6 +193,31 @@ class ResumeResponse(BaseModel):
     ]
 
 
+class VerificationOut(BaseModel):
+    status: Annotated[
+        str,
+        Field(
+            description=(
+                "valid: the stored WAV parses and matches its recorded "
+                "metadata; invalid: it is missing, unreadable or malformed"
+            )
+        ),
+    ]
+    frame_count: int | None
+    data_offset: int | None
+    data_length: int | None
+    reason: Annotated[
+        str,
+        Field(
+            description=(
+                "Human-readable verification outcome; describes any clamp "
+                "applied at the data/RIFF/file intersection"
+            )
+        ),
+    ]
+    checked_at: str
+
+
 class RecordingOut(BaseModel):
     id: str
     original_filename: str
@@ -206,6 +231,17 @@ class RecordingOut(BaseModel):
     created_at: str
     revoked: bool
     revoked_at: str | None
+    verification: Annotated[
+        VerificationOut | None,
+        Field(
+            description=(
+                "Cached on-demand verification result; null when the "
+                "recording has not been checked yet. Opening the archive "
+                "never scans files: a check happens only when the recording "
+                "is used by a selection or a publish."
+            )
+        ),
+    ] = None
 
 
 class SelectionOut(BaseModel):

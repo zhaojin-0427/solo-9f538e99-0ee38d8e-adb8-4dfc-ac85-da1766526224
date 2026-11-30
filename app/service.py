@@ -13,9 +13,21 @@ from . import intervals
 from .db import Database
 from .errors import ConflictError, NotFoundError, ValidationError
 from .storage import RecordingStorage
+from .verification import RecordingVerifier, VerificationResult
 from .wav import HEADER_SIZE, MAX_PCM_BYTES
 
 PROGRAMME_HEADER_SIZE = HEADER_SIZE
+
+
+def _verification_details(verification: VerificationResult) -> dict:
+    return {
+        "status": verification.status,
+        "frame_count": verification.frame_count,
+        "data_offset": verification.data_offset,
+        "data_length": verification.data_length,
+        "reason": verification.reason,
+        "checked_at": verification.checked_at,
+    }
 
 
 def utcnow() -> str:
@@ -82,10 +94,12 @@ class ArchiveService:
         db: Database,
         storage: RecordingStorage,
         media_root: Path,
+        verifier: RecordingVerifier,
     ):
         self.db = db
         self.storage = storage
         self.media_root = Path(media_root)
+        self.verifier = verifier
 
     # ------------------------------------------------------------------
     # Recordings
@@ -123,6 +137,24 @@ class ArchiveService:
                     created_at,
                 ),
             )
+            # The file was just parsed under the strict intersection rule, so
+            # its verification result is immediately trustworthy and cached.
+            conn.execute(
+                """
+                INSERT INTO recording_verifications (
+                    recording_id, status, verified_frame_count,
+                    verified_data_offset, verified_data_length,
+                    reason, checked_at
+                ) VALUES (?, 'valid', ?, ?, ?, 'ok', ?)
+                """,
+                (
+                    recording_id,
+                    info.frame_count,
+                    info.data_offset,
+                    info.data_length,
+                    created_at,
+                ),
+            )
         return self.get_recording(recording_id)
 
     def get_recording(self, recording_id: str) -> RecordingRecord:
@@ -133,6 +165,13 @@ class ArchiveService:
         if row is None:
             raise NotFoundError(f"recording {recording_id!r} was not found")
         return RecordingRecord.from_row(row)
+
+    def get_recording_verification(
+        self, recording_id: str
+    ) -> VerificationResult | None:
+        """Cached verification only; never triggers a disk scan."""
+
+        return self.verifier.cached(recording_id)
 
     def list_recordings(self) -> list[RecordingRecord]:
         with self.db.read() as conn:
@@ -278,8 +317,11 @@ class ArchiveService:
             raise ValidationError("a programme needs at least one selection")
         programme_id = uuid.uuid4().hex
         created_at = utcnow()
+        # WAV verification reads files and must happen outside the write
+        # transaction so a stuck file cannot block unrelated programmes.
+        prepared = self._resolve_selections(selections)
         with self.db.transaction() as conn:
-            prepared = self._prepare_selections(conn, selections)
+            self._assert_recording_states(conn, prepared)
             conn.execute(
                 """
                 INSERT INTO programmes (
@@ -322,6 +364,7 @@ class ArchiveService:
     ) -> dict:
         if not selections:
             raise ValidationError("a programme needs at least one selection")
+        prepared = self._resolve_selections(selections)
         with self.db.transaction() as conn:
             programme = conn.execute(
                 "SELECT * FROM programmes WHERE id = ?", (programme_id,)
@@ -334,7 +377,7 @@ class ArchiveService:
                 raise ConflictError(
                     "a published programme's selections are fixed"
                 )
-            prepared = self._prepare_selections(conn, selections)
+            self._assert_recording_states(conn, prepared)
             conn.execute(
                 "DELETE FROM selections WHERE programme_id = ?",
                 (programme_id,),
@@ -370,24 +413,56 @@ class ArchiveService:
             )
         return self.get_programme(programme_id)
 
-    def _prepare_selections(self, conn, selections: Sequence[SelectionInput]):
-        prepared = []
+    def _resolve_selections(
+        self, selections: Sequence[SelectionInput]
+    ) -> list[dict]:
+        """Validate selections against the *verified* playable frame count.
+
+        Every recording referenced here is verified on demand (cached after
+        the first check).  Disk reads happen before any write transaction is
+        opened.
+        """
+
+        prepared: list[dict] = []
+        # Fetch rows up front so a missing recording is still a 404 and each
+        # WAV is verified at most once per request.
+        rows: dict[str, tuple[object, VerificationResult]] = {}
+        unique_ids: list[str] = []
         for selection in selections:
-            row = conn.execute(
-                "SELECT * FROM recordings WHERE id = ?",
-                (selection.recording_id,),
-            ).fetchone()
+            if selection.recording_id not in unique_ids:
+                unique_ids.append(selection.recording_id)
+        for recording_id in unique_ids:
+            with self.db.read() as conn:
+                row = conn.execute(
+                    "SELECT * FROM recordings WHERE id = ?",
+                    (recording_id,),
+                ).fetchone()
             if row is None:
                 raise NotFoundError(
-                    f"recording {selection.recording_id!r} was not found"
+                    f"recording {recording_id!r} was not found"
                 )
             if row["revoked_at"] is not None:
                 raise ConflictError(
-                    f"recording {selection.recording_id!r} has been revoked"
+                    f"recording {recording_id!r} has been revoked"
                 )
+            # Disk I/O happens after the read connection is closed.
+            verification = self.verifier.ensure_verified(row)
+            if not verification.valid:
+                raise ConflictError(
+                    f"recording {recording_id!r} cannot be used: "
+                    f"{verification.reason}",
+                    details={
+                        "recording_id": recording_id,
+                        "verification": _verification_details(verification),
+                    },
+                )
+            rows[recording_id] = (row, verification)
+
+        for selection in selections:
+            row, verification = rows[selection.recording_id]
             start = int(selection.start_sample)
             end = int(selection.end_sample)
-            frame_count = int(row["frame_count"])
+            frame_count = int(verification.frame_count)
             if start < 0:
                 raise ValidationError("start_sample must be >= 0")
             if end <= start:
@@ -397,9 +472,16 @@ class ArchiveService:
                 )
             if end > frame_count:
                 raise ValidationError(
-                    f"selection exceeds recording length: end_sample={end} "
-                    f"but recording has {frame_count} frames",
-                    details={"frame_count": frame_count},
+                    f"selection exceeds playable recording length: "
+                    f"end_sample={end} but recording "
+                    f"{selection.recording_id!r} has {frame_count} "
+                    "playable frames after data/RIFF/file intersection",
+                    details={
+                        "recording_id": selection.recording_id,
+                        "playable_frame_count": frame_count,
+                        "start_sample": start,
+                        "end_sample": end,
+                    },
                 )
             block_align = int(row["block_align"])
             prepared.append(
@@ -408,15 +490,37 @@ class ArchiveService:
                     "start_sample": start,
                     "end_sample": end,
                     "frames": end - start,
-                    "byte_offset": int(row["data_offset"]) + start * block_align,
+                    "byte_offset": int(verification.data_offset)
+                    + start * block_align,
                     "byte_length": (end - start) * block_align,
                 }
             )
         return prepared
 
+    @staticmethod
+    def _assert_recording_states(conn, prepared: Sequence[dict]) -> None:
+        """Cheap in-transaction re-check of the rows resolved earlier."""
+
+        for selection in prepared:
+            row = conn.execute(
+                "SELECT revoked_at FROM recordings WHERE id = ?",
+                (selection["recording_id"],),
+            ).fetchone()
+            if row is None:  # pragma: no cover - existence checked earlier
+                raise NotFoundError(
+                    f"recording {selection.recording_id!r} was not found"
+                )
+            if row["revoked_at"] is not None:
+                raise ConflictError(
+                    f"recording {selection.recording_id!r} has been revoked"
+                )
+
     def publish_programme(self, programme_id: str) -> dict:
-        published_at = utcnow()
-        with self.db.transaction() as conn:
+        # Verification (which may read WAV files) is completed before the
+        # write transaction so a blocked file never stalls unrelated
+        # publishes or downloads.  No row is mutated until every check has
+        # passed, so a rejected publish leaves the draft exactly as it was.
+        with self.db.read() as conn:
             programme = conn.execute(
                 "SELECT * FROM programmes WHERE id = ?", (programme_id,)
             ).fetchone()
@@ -426,12 +530,13 @@ class ArchiveService:
                 )
             if programme["status"] != "draft":
                 raise ConflictError("programme is already published")
-            selections = conn.execute(
-                "SELECT recording_id, byte_length FROM selections "
+            selection_rows = conn.execute(
+                "SELECT position, recording_id, start_sample, end_sample, "
+                "byte_offset, byte_length FROM selections "
                 "WHERE programme_id = ? ORDER BY position",
                 (programme_id,),
             ).fetchall()
-            if not selections:
+            if not selection_rows:
                 raise ValidationError(
                     "a programme needs at least one selection"
                 )
@@ -452,6 +557,99 @@ class ArchiveService:
                         ]
                     },
                 )
+            recording_ids = list(
+                dict.fromkeys(row["recording_id"] for row in selection_rows)
+            )
+            recording_rows = {
+                rid: conn.execute(
+                    "SELECT * FROM recordings WHERE id = ?", (rid,)
+                ).fetchone()
+                for rid in recording_ids
+            }
+
+        # All disk-backed verification happens after the read connection has
+        # been returned, so one blocked file cannot hold a database
+        # connection or stall unrelated requests.
+        verification_by_id: dict[str, VerificationResult] = {}
+        for rid, recording in recording_rows.items():
+            verification = self.verifier.ensure_verified(recording)
+            verification_by_id[rid] = verification
+            if not verification.valid:
+                offending = next(
+                    row for row in selection_rows if row["recording_id"] == rid
+                )
+                raise ConflictError(
+                    f"recording {rid!r} cannot be published: "
+                    f"{verification.reason}",
+                    details={
+                        "recording_id": rid,
+                        "selection_position": offending["position"],
+                        "verification": _verification_details(verification),
+                    },
+                )
+
+        for row in selection_rows:
+            self._assert_selection_within_recording(
+                row,
+                recording_rows[row["recording_id"]],
+                verification_by_id[row["recording_id"]],
+            )
+
+        published_at = utcnow()
+        with self.db.transaction() as conn:
+            # Re-read inside the write transaction.  BEGIN IMMEDIATE makes
+            # this block mutually exclusive with a concurrent selection
+            # replacement, so the rows validated here are exactly the ones
+            # that get frozen.  Only cached verification results are used
+            # (no disk I/O inside a transaction); every recording this draft
+            # references was verified in the read phase above.
+            locked = conn.execute(
+                "SELECT status FROM programmes WHERE id = ?",
+                (programme_id,),
+            ).fetchone()
+            if locked is None:  # pragma: no cover - existence checked above
+                raise NotFoundError(
+                    f"programme {programme_id!r} was not found"
+                )
+            if locked["status"] != "draft":
+                raise ConflictError("programme is already published")
+            locked_selections = conn.execute(
+                "SELECT position, recording_id, start_sample, end_sample, "
+                "byte_offset, byte_length FROM selections "
+                "WHERE programme_id = ? ORDER BY position",
+                (programme_id,),
+            ).fetchall()
+            for row in locked_selections:
+                rid = row["recording_id"]
+                recording = conn.execute(
+                    "SELECT * FROM recordings WHERE id = ?", (rid,)
+                ).fetchone()
+                if recording is None:  # pragma: no cover - FK enforced
+                    raise NotFoundError(
+                        f"recording {rid!r} was not found"
+                    )
+                if recording["revoked_at"] is not None:
+                    raise ConflictError(
+                        "cannot publish a programme that uses revoked "
+                        "recordings",
+                        details={"revoked_recording_ids": [rid]},
+                    )
+                cached = self.verifier.cached(rid)
+                if cached is None or not cached.valid:
+                    raise ConflictError(
+                        "the programme's selections changed before publish; "
+                        "retry the publish to re-verify the recordings",
+                        details={"recording_id": rid},
+                    )
+                self._assert_selection_within_recording(
+                    row, recording, cached
+                )
+
+            selections = conn.execute(
+                "SELECT recording_id, byte_length FROM selections "
+                "WHERE programme_id = ? ORDER BY position",
+                (programme_id,),
+            ).fetchall()
             pcm_bytes = sum(int(row["byte_length"]) for row in selections)
             if pcm_bytes > MAX_PCM_BYTES:
                 raise ValidationError(
@@ -482,6 +680,63 @@ class ArchiveService:
                 ),
             )
         return self.get_programme(programme_id)
+
+    @staticmethod
+    def _assert_selection_within_recording(
+        selection_row, recording_row, verification: VerificationResult
+    ) -> None:
+        """Reject a draft selection whose frames are not fully playable.
+
+        This is the gate for drafts created before the strict intersection
+        rule: the draft itself is preserved, and the error names both the
+        recording and the offending selection.
+        """
+
+        rid = selection_row["recording_id"]
+        position = int(selection_row["position"])
+        start = int(selection_row["start_sample"])
+        end = int(selection_row["end_sample"])
+        frame_count = int(verification.frame_count)
+        data_offset = int(verification.data_offset)
+        data_length = int(verification.data_length)
+        block_align = int(recording_row["block_align"])
+
+        problems = []
+        if start < 0 or end <= start:
+            problems.append("degenerate sample range")
+        if end > frame_count:
+            problems.append(
+                f"end_sample={end} exceeds playable frame count "
+                f"{frame_count}"
+            )
+        byte_end = int(selection_row["byte_offset"]) + int(
+            selection_row["byte_length"]
+        )
+        if (
+            int(selection_row["byte_offset"]) < data_offset
+            or byte_end > data_offset + data_length
+        ):
+            problems.append(
+                f"byte range "
+                f"[{selection_row['byte_offset']}, {byte_end}) falls "
+                f"outside the verified data payload "
+                f"[{data_offset}, {data_offset + data_length})"
+            )
+        if problems:
+            raise ValidationError(
+                f"selection at position {position} of recording {rid!r} is "
+                "out of bounds: " + "; ".join(problems),
+                details={
+                    "programme_selection_position": position,
+                    "recording_id": rid,
+                    "start_sample": start,
+                    "end_sample": end,
+                    "playable_frame_count": frame_count,
+                    "verified_data_offset": data_offset,
+                    "verified_data_length": data_length,
+                    "block_align": block_align,
+                },
+            )
 
     # ------------------------------------------------------------------
     # Read models

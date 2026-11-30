@@ -26,6 +26,7 @@ from .schemas import (
 )
 from .service import ArchiveService, SelectionInput
 from .storage import RecordingStorage
+from .verification import RecordingVerifier
 
 API_TITLE = "Community Radio Programme Archive"
 API_DESCRIPTION = """
@@ -48,7 +49,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     storage = RecordingStorage(settings.media_root, settings.max_upload_bytes)
     database.initialize()
     storage.initialize()
-    service = ArchiveService(database, storage, settings.media_root)
+    verifier = RecordingVerifier(database, storage)
+    service = ArchiveService(database, storage, settings.media_root, verifier)
     reader = ProgrammeReader(database, settings.media_root)
 
     @contextlib.asynccontextmanager
@@ -142,7 +144,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         svc: ArchiveService = Depends(get_service),
     ):
         record = svc.create_recording(file.file, file.filename or "")
-        return _recording_dict(record)
+        return _recording_dict(
+            record, svc.get_recording_verification(record.id)
+        )
 
     @app.get(
         "/recordings",
@@ -151,7 +155,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response_model=list[RecordingOut],
     )
     def list_recordings(svc: ArchiveService = Depends(get_service)):
-        return [_recording_dict(r) for r in svc.list_recordings()]
+        return [
+            _recording_dict(r, svc.get_recording_verification(r.id))
+            for r in svc.list_recordings()
+        ]
 
     @app.get(
         "/recordings/{recording_id}",
@@ -162,7 +169,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_recording(
         recording_id: str, svc: ArchiveService = Depends(get_service)
     ):
-        return _recording_dict(svc.get_recording(recording_id))
+        record = svc.get_recording(recording_id)
+        return _recording_dict(
+            record, svc.get_recording_verification(recording_id)
+        )
 
     @app.post(
         "/recordings/{recording_id}/revoke",
@@ -390,7 +400,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
-def _recording_dict(record) -> dict:
+def _recording_dict(record, verification=None) -> dict:
     return {
         "id": record.id,
         "original_filename": record.original_filename,
@@ -404,6 +414,18 @@ def _recording_dict(record) -> dict:
         "created_at": record.created_at,
         "revoked": record.revoked,
         "revoked_at": record.revoked_at,
+        "verification": (
+            {
+                "status": verification.status,
+                "frame_count": verification.frame_count,
+                "data_offset": verification.data_offset,
+                "data_length": verification.data_length,
+                "reason": verification.reason,
+                "checked_at": verification.checked_at,
+            }
+            if verification is not None
+            else None
+        ),
     }
 
 
