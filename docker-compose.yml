@@ -1,0 +1,17 @@
+services:
+  archive:
+    build: .
+    image: community-radio-archive:latest
+    ports:
+      - "8000:8000"
+    environment:
+      RADIO_DB_PATH: /data/radio.db
+      RADIO_MEDIA_ROOT: /data/media
+      RADIO_MAX_UPLOAD_BYTES: "536870912"
+      RADIO_MAX_STREAM_CHUNK_BYTES: "4194304"
+    volumes:
+      - radio-data:/data
+    restart: unless-stopped
+
+volumes:
+  radio-data:
